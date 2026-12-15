@@ -829,7 +829,7 @@ class Transport(virtual.Transport):
         # submit new requests for all active queues
         # longer timeout means less frequent polling
         # and more messages in a single bulk
-        self._submit_get_bulk_requests(timeout=10)
+        self._submit_get_bulk_requests(timeout=None)
 
         done, _ = wait(
             self._get_bulk_future_to_queue,
