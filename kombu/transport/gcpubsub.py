@@ -34,11 +34,13 @@ Transport Options
   Defaults to 10.
 * ``pull_timeout_seconds``: (int) The timeout of each pull request that the
   consumer sends for an active queue. A longer timeout means fewer pull
-  requests on a quiet queue and more messages in a single bulk.
+  requests on a quiet queue and more messages in a single bulk. A pull in
+  progress can delay the exit of the process by up to this time.
   Defaults to 10.
 * ``retry_timeout_seconds``: (int) The maximum time to wait before retrying.
 * ``publish_confirm_timeout_seconds``: (float) The maximum time a publish
-  waits for Pub/Sub to confirm the message. If the publish fails or is not
+  waits for Pub/Sub to confirm the message. It applies to every publish on
+  the connection, not only to task messages. If the publish fails or is not
   confirmed in this time, it raises ``PublishNotConfirmedError``, which is
   one of the transport's ``channel_errors``, so the producer's retry policy
   can retry it. When not set, a publish does not wait, and a failed publish
