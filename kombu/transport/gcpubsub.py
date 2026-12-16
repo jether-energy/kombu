@@ -30,27 +30,36 @@ Transport Options
   activity or changes made to their properties are removed after this period.
   Examples of subscriber activities include open connections,
   active pulls, or successful pushes.
-* ``wait_time_seconds``: (int) The maximum time to wait for new messages.
+* ``wait_time_seconds``: (int) The timeout of a single-message pull
+  (``basic_get``), and of the consumer pull when ``pull_timeout_seconds``
+  is 0 or None.
   Defaults to 10.
 * ``pull_timeout_seconds``: (int) The timeout of each pull request that the
   consumer sends for an active queue. A longer timeout means fewer pull
-  requests on a quiet queue and more messages in a single bulk. A pull in
-  progress can delay the exit of the process by up to this time.
+  requests on a quiet queue. At exit, the process waits for each pull in
+  progress to end, so a longer timeout can also delay the exit.
   Defaults to 10.
-* ``retry_timeout_seconds``: (int) The maximum time to wait before retrying.
+* ``retry_timeout_seconds``: (int) The deadline for the retries of pulls,
+  acks and fanout publishes.
+  Defaults to 300.
 * ``publish_confirm_timeout_seconds``: (float) The maximum time a publish
   waits for Pub/Sub to confirm the message. It applies to every publish on
   the connection, not only to task messages. If the publish fails or is not
-  confirmed in this time, it raises ``PublishNotConfirmedError``, which is
-  one of the transport's ``channel_errors``, so the producer's retry policy
-  can retry it. When not set, a publish does not wait, and a failed publish
-  is only logged.
+  confirmed in this time, it raises
+  ``kombu.transport.gcpubsub.PublishNotConfirmedError``. The error is one of
+  the transport's ``channel_errors``, and the transport has no
+  ``recoverable_connection_errors``, so ``Producer.publish(retry=True)``
+  opens a new channel with a new publisher client and retries the publish
+  one time. A publish that is not confirmed in time is not cancelled and
+  can still arrive, so the retry can send the message two times. When the
+  option is None, a publish does not wait, and a publish that fails after
+  the call returns is only logged.
   Defaults to None.
 * ``bulk_max_messages``: (int) The maximum number of messages to pull in bulk.
   Defaults to 100.
 * ``pubsub_api_transport``: (str) The transport protocol to use for
   Pub/Sub API calls. Valid values are 'rest', 'grpc', or 'grpc_asyncio'.
-  Defaults to 'rest'.
+  Defaults to 'grpc'.
 * ``stable_fanout_subscriptions``: (bool) Name a fanout queue's subscription
   after the queue and host only, without the process id, so it can be created
   ahead of the process that consumes it. Binding to one that already exists
@@ -890,8 +899,6 @@ class Transport(virtual.Transport):
         self._rm_empty_bulk_requests()
 
         # submit new requests for all active queues
-        # longer timeout means less frequent polling
-        # and more messages in a single bulk
         self._submit_get_bulk_requests()
 
         done, _ = wait(
