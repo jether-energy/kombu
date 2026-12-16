@@ -439,18 +439,18 @@ class Channel(virtual.Channel):
 
     def _handle_publish_future(self, future, topic_path, routing_key, message):
         # the publisher sends in a background thread, so a failed publish
-        # shows only on its future. celery sets correlation_id to the task id
-        message_id = message['properties'].get('correlation_id')
+        # shows only on its future
+        correlation_id = message['properties'].get('correlation_id')
 
         def log_failure(done_future):
             exc = done_future.exception()
             if exc is not None:
                 logger.error(
                     'failed to publish to topic: %s, routing_key: %s, '
-                    'message id: %s',
+                    'correlation_id: %s',
                     topic_path,
                     routing_key,
-                    message_id,
+                    correlation_id,
                     exc_info=exc,
                 )
 
@@ -463,8 +463,8 @@ class Channel(virtual.Channel):
         except Exception as exc:
             raise PublishNotConfirmedError(
                 f'publish to topic: {topic_path}, routing_key: {routing_key}, '
-                f'message id: {message_id} failed or was not confirmed in '
-                f'{timeout}s: {exc!r}'
+                f'correlation_id: {correlation_id} failed or was not '
+                f'confirmed in {timeout}s: {exc!r}'
             ) from exc
 
     def _get(self, queue: str, timeout: float = None):
