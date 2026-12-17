@@ -389,10 +389,13 @@ class Channel(virtual.Channel):
             routing_key,
         )
         encoded_message = dumps(message)
-        self.publisher.publish(
+        future = self.publisher.publish(
             qdesc.topic_path,
             encoded_message.encode("utf-8"),
             routing_key=routing_key,
+        )
+        self._log_publish_failure(
+            future, qdesc.topic_path, routing_key, message
         )
 
     def _put_fanout(self, exchange, message, routing_key, **kwargs):
@@ -411,11 +414,31 @@ class Channel(virtual.Channel):
             topic_path,
         )
         encoded_message = dumps(message)
-        self.publisher.publish(
+        future = self.publisher.publish(
             topic_path,
             encoded_message.encode("utf-8"),
             retry=Retry(deadline=self.retry_timeout_seconds),
         )
+        self._log_publish_failure(future, topic_path, routing_key, message)
+
+    def _log_publish_failure(self, future, topic_path, routing_key, message):
+        # the publisher sends in a background thread, so a failed publish
+        # shows only on its future
+        correlation_id = message['properties'].get('correlation_id')
+
+        def log_failure(done_future):
+            exc = done_future.exception()
+            if exc is not None:
+                logger.error(
+                    'failed to publish to topic: %s, routing_key: %s, '
+                    'correlation_id: %s',
+                    topic_path,
+                    routing_key,
+                    correlation_id,
+                    exc_info=exc,
+                )
+
+        future.add_done_callback(log_failure)
 
     def _get(self, queue: str, timeout: float = None):
         """Retrieves a single message from a queue."""

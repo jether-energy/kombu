@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from concurrent.futures import Future
 from datetime import datetime
 from queue import Empty
@@ -9,6 +10,7 @@ import pytest
 from _socket import timeout as socket_timeout
 from google.api_core.exceptions import (AlreadyExists, DeadlineExceeded,
                                         PermissionDenied)
+from google.cloud.pubsub_v1.publisher.futures import Future as PublishFuture
 from google.pubsub_v1.types.pubsub import Subscription
 
 from uuid import NAMESPACE_OID
@@ -89,6 +91,38 @@ def channel():
             Channel, 'qos', new_callable=MagicMock
         ):
             yield channel
+
+
+PUBLISH_MESSAGE = {
+    'properties': {
+        'correlation_id': 'task_id',
+        'delivery_info': {'routing_key': 'msg_key'},
+    }
+}
+
+
+def put_direct(channel):
+    channel._queue_cache['kombu-test_queue'] = QueueDescriptor(
+        name='kombu-test_queue',
+        topic_path='topic_path',
+        subscription_id='kombu-test_queue',
+        subscription_path='subscription_path',
+    )
+    channel._put('test_queue', PUBLISH_MESSAGE)
+
+
+def put_fanout(channel):
+    channel.publisher.topic_path = MagicMock(return_value='topic_path')
+    channel._fanout_topics = {'topic_path'}
+    channel._put_fanout('test_exchange', PUBLISH_MESSAGE, 'fanout_key')
+
+
+def gcpubsub_error_records(caplog):
+    return [
+        record for record in caplog.records
+        if record.name == 'kombu.transport.gcpubsub'
+        and record.levelno == logging.ERROR
+    ]
 
 
 class test_Channel:
@@ -407,6 +441,46 @@ class test_Channel:
             b'{"properties": {"delivery_info": {"routing_key": "test_key"}}}'
             in channel.publisher.publish.call_args
         )
+
+    @pytest.mark.parametrize(
+        'put,routing_key',
+        [(put_direct, 'msg_key'), (put_fanout, 'fanout_key')],
+    )
+    def test_put_logs_failed_publish(self, channel, caplog, put, routing_key):
+        future = PublishFuture()
+        error = DeadlineExceeded('deadline')
+        channel.publisher.publish.return_value = future
+        put(channel)
+        assert gcpubsub_error_records(caplog) == []
+
+        future.set_exception(error)
+
+        records = gcpubsub_error_records(caplog)
+        assert [record.getMessage() for record in records] == [
+            'failed to publish to topic: topic_path, '
+            f'routing_key: {routing_key}, correlation_id: task_id'
+        ]
+        assert records[0].exc_info[1] is error
+
+    @pytest.mark.parametrize('put', [put_direct, put_fanout])
+    def test_put_logs_nothing_on_success(self, channel, caplog, put):
+        future = PublishFuture()
+        channel.publisher.publish.return_value = future
+        put(channel)
+
+        future.set_result('message_id')
+
+        assert gcpubsub_error_records(caplog) == []
+
+    @pytest.mark.parametrize('put', [put_direct, put_fanout])
+    def test_put_does_not_wait(self, channel, put):
+        future = MagicMock(spec=PublishFuture)
+        channel.publisher.publish.return_value = future
+
+        put(channel)
+
+        future.add_done_callback.assert_called_once()
+        future.result.assert_not_called()
 
     def test_get(self, channel):
         queue = "test_queue"
