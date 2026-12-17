@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import logging
-import threading
 from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeoutError
-from concurrent.futures import wait
 from datetime import datetime
 from queue import Empty
 from unittest.mock import MagicMock, call, patch
@@ -18,11 +15,8 @@ from google.pubsub_v1.types.pubsub import Subscription
 
 from uuid import NAMESPACE_OID
 
-from kombu import Connection
-from kombu.transport.gcpubsub import (AtomicCounter, Channel,
-                                      PublishNotConfirmedError,
-                                      QueueDescriptor, Transport,
-                                      UnackedIds)
+from kombu.transport.gcpubsub import (AtomicCounter, Channel, QueueDescriptor,
+                                      Transport, UnackedIds)
 
 
 class test_UnackedIds:
@@ -107,33 +101,20 @@ PUBLISH_MESSAGE = {
 }
 
 
-def add_test_queue(channel):
+def put_direct(channel):
     channel._queue_cache['kombu-test_queue'] = QueueDescriptor(
         name='kombu-test_queue',
         topic_path='topic_path',
         subscription_id='kombu-test_queue',
         subscription_path='subscription_path',
     )
+    channel._put('test_queue', PUBLISH_MESSAGE)
 
 
-def put_direct(channel, message):
-    add_test_queue(channel)
-    channel._put('test_queue', message)
-
-
-def put_fanout(channel, message):
+def put_fanout(channel):
     channel.publisher.topic_path = MagicMock(return_value='topic_path')
     channel._fanout_topics = {'topic_path'}
-    channel._put_fanout('test_exchange', message, 'fanout_key')
-
-
-# each put and the routing key that it logs
-PUTS = [(put_direct, 'msg_key'), (put_fanout, 'fanout_key')]
-
-
-def publish_with_future(channel, put, future):
-    channel.publisher.publish = MagicMock(return_value=future)
-    put(channel, PUBLISH_MESSAGE)
+    channel._put_fanout('test_exchange', PUBLISH_MESSAGE, 'fanout_key')
 
 
 def gcpubsub_error_records(caplog):
@@ -414,7 +395,6 @@ class test_Channel:
         assert queue not in channel._queue_cache
 
     def test_put(self, channel):
-        channel.transport_options = {}
         queue = "test_queue"
         message = {
             "properties": {"delivery_info": {"routing_key": "test_key"}}
@@ -437,7 +417,6 @@ class test_Channel:
             "properties": {"delivery_info": {"routing_key": "test_key"}}
         }
         routing_key = "test_key"
-        channel.transport_options = {}
 
         channel._lookup = MagicMock()
         channel._queue_bind = MagicMock()
@@ -463,91 +442,45 @@ class test_Channel:
             in channel.publisher.publish.call_args
         )
 
-    @pytest.mark.parametrize('put,routing_key', PUTS)
+    @pytest.mark.parametrize(
+        'put,routing_key',
+        [(put_direct, 'msg_key'), (put_fanout, 'fanout_key')],
+    )
     def test_put_logs_failed_publish(self, channel, caplog, put, routing_key):
-        channel.transport_options = {}
         future = PublishFuture()
         error = DeadlineExceeded('deadline')
-        publish_with_future(channel, put, future)
+        channel.publisher.publish.return_value = future
+        put(channel)
         assert gcpubsub_error_records(caplog) == []
 
         future.set_exception(error)
 
         records = gcpubsub_error_records(caplog)
         assert [record.getMessage() for record in records] == [
-            f'failed to publish to topic: topic_path, '
+            'failed to publish to topic: topic_path, '
             f'routing_key: {routing_key}, correlation_id: task_id'
         ]
         assert records[0].exc_info[1] is error
 
     @pytest.mark.parametrize('put', [put_direct, put_fanout])
-    def test_put_logs_nothing_on_success(
-        self, channel, caplog, put
-    ):
-        channel.transport_options = {}
+    def test_put_logs_nothing_on_success(self, channel, caplog, put):
         future = PublishFuture()
-        publish_with_future(channel, put, future)
+        channel.publisher.publish.return_value = future
+        put(channel)
 
         future.set_result('message_id')
 
         assert gcpubsub_error_records(caplog) == []
 
     @pytest.mark.parametrize('put', [put_direct, put_fanout])
-    def test_put_does_not_wait_by_default(self, channel, put):
-        channel.transport_options = {}
+    def test_put_does_not_wait(self, channel, put):
         future = MagicMock(spec=PublishFuture)
+        channel.publisher.publish.return_value = future
 
-        publish_with_future(channel, put, future)
+        put(channel)
 
         future.add_done_callback.assert_called_once()
         future.result.assert_not_called()
-
-    @pytest.mark.parametrize('put,routing_key', PUTS)
-    def test_put_confirm_logs_and_raises_on_failure(
-        self, channel, caplog, put, routing_key
-    ):
-        channel.transport_options = {'publish_confirm_timeout_seconds': 5}
-        future = PublishFuture()
-        error = DeadlineExceeded('deadline')
-        future.set_exception(error)
-
-        with pytest.raises(
-            PublishNotConfirmedError,
-            match=f'routing_key: {routing_key}, correlation_id: task_id '
-            f'failed or was not confirmed in 5s',
-        ) as exc_info:
-            publish_with_future(channel, put, future)
-
-        assert exc_info.value.__cause__ is error
-        records = gcpubsub_error_records(caplog)
-        assert len(records) == 1
-        assert records[0].exc_info[1] is error
-
-    @pytest.mark.parametrize('put', [put_direct, put_fanout])
-    def test_put_confirm_raises_on_timeout(self, channel, put):
-        channel.transport_options = {'publish_confirm_timeout_seconds': 7}
-        future = MagicMock(spec=PublishFuture)
-        future.result.side_effect = FutureTimeoutError()
-
-        with pytest.raises(
-            PublishNotConfirmedError, match='confirmed in 7s'
-        ) as exc_info:
-            publish_with_future(channel, put, future)
-
-        future.result.assert_called_once_with(timeout=7)
-        assert isinstance(exc_info.value.__cause__, FutureTimeoutError)
-
-    @pytest.mark.parametrize('put', [put_direct, put_fanout])
-    def test_put_confirm_waits_and_returns_on_success(
-        self, channel, put
-    ):
-        channel.transport_options = {'publish_confirm_timeout_seconds': 5}
-        future = MagicMock(spec=PublishFuture)
-        future.result.return_value = 'message_id'
-
-        publish_with_future(channel, put, future)
-
-        future.result.assert_called_once_with(timeout=5)
 
     def test_get(self, channel):
         queue = "test_queue"
@@ -1068,14 +1001,12 @@ class test_Transport:
             with pytest.raises(Empty):
                 transport._drain_from_active_queues(timeout=10)
             mock_rm_empty.assert_called_once()
-            mock_submit.assert_called_once_with()
+            mock_submit.assert_called_once_with(timeout=10)
             mock_wait.assert_called_once()
 
     def test_drain_from_active_queues_done(self, transport):
-        payload = {'properties': {'delivery_info': {}}}
         future = Future()
-        future.set_result(('queue', [payload]))
-        callback = MagicMock()
+        future.set_result(('queue', [{'properties': {'delivery_info': {}}}]))
 
         with patch.object(
             transport, '_rm_empty_bulk_requests'
@@ -1083,17 +1014,22 @@ class test_Transport:
             transport, '_submit_get_bulk_requests'
         ) as mock_submit, patch(
             'kombu.transport.gcpubsub.wait', return_value=({future}, set())
-        ) as mock_wait:
-            transport._callbacks = {'queue': callback}
+        ) as mock_wait, patch.object(
+            transport, '_deliver'
+        ) as mock_deliver:
+            transport._callbacks = {'queue'}
             transport._drain_from_active_queues(timeout=10)
             mock_rm_empty.assert_called_once()
-            mock_submit.assert_called_once_with()
+            mock_submit.assert_called_once_with(timeout=10)
             mock_wait.assert_called_once()
-            callback.assert_called_once_with(payload)
+            mock_deliver.assert_called_once_with(
+                {'properties': {'delivery_info': {}}}, 'queue'
+            )
 
+            mock_deliver_call_count = mock_deliver.call_count
             transport._callbacks = {}
             transport._drain_from_active_queues(timeout=10)
-            callback.assert_called_once()
+            assert mock_deliver_call_count == mock_deliver.call_count
 
     def test_drain_from_active_queues_exception(self, transport):
         future = Future()
@@ -1109,7 +1045,7 @@ class test_Transport:
             with pytest.raises(Empty):
                 transport._drain_from_active_queues(timeout=10)
             mock_rm_empty.assert_called_once()
-            mock_submit.assert_called_once_with()
+            mock_submit.assert_called_once_with(timeout=10)
             mock_wait.assert_called_once()
 
     def test_rm_empty_bulk_requests(self, transport):
@@ -1131,23 +1067,21 @@ class test_Transport:
     def test_submit_get_bulk_requests(self, transport):
         channel_mock = MagicMock(spec=Channel)
         channel_mock._active_queues = ['queue1', 'queue2']
-        channel_mock.pull_timeout_seconds = 25
         transport.channels = [channel_mock]
 
         with patch.object(
             transport._pool, 'submit', return_value=MagicMock()
         ) as mock_submit:
-            transport._submit_get_bulk_requests()
+            transport._submit_get_bulk_requests(timeout=10)
 
             # Check that submit was called twice, once for each queue
             assert mock_submit.call_count == 2
-            mock_submit.assert_any_call(channel_mock._get_bulk, 'queue1', 25)
-            mock_submit.assert_any_call(channel_mock._get_bulk, 'queue2', 25)
+            mock_submit.assert_any_call(channel_mock._get_bulk, 'queue1', 10)
+            mock_submit.assert_any_call(channel_mock._get_bulk, 'queue2', 10)
 
     def test_submit_get_bulk_requests_with_existing_futures(self, transport):
         channel_mock = MagicMock(spec=Channel)
         channel_mock._active_queues = ['queue1', 'queue2']
-        channel_mock.pull_timeout_seconds = 25
         transport.channels = [channel_mock]
 
         # Simulate existing futures
@@ -1157,55 +1091,10 @@ class test_Transport:
         with patch.object(
             transport._pool, 'submit', return_value=MagicMock()
         ) as mock_submit:
-            transport._submit_get_bulk_requests()
+            transport._submit_get_bulk_requests(timeout=10)
 
             # Check that submit was called only once for the new queue
             assert mock_submit.call_count == 1
             mock_submit.assert_called_with(
-                channel_mock._get_bulk, 'queue2', 25
+                channel_mock._get_bulk, 'queue2', 10
             )
-
-    @pytest.mark.parametrize(
-        'transport_options,expected_timeout',
-        [({'wait_time_seconds': 3}, 10), ({'pull_timeout_seconds': 30}, 30)],
-    )
-    def test_pull_timeout_option_reaches_pull(
-        self, transport, channel, transport_options, expected_timeout
-    ):
-        channel.transport_options = transport_options
-        channel._active_queues = ['test_queue']
-        add_test_queue(channel)
-        channel.bulk_max_messages = 10
-        channel.qos.can_consume_max_estimate = MagicMock(return_value=None)
-        channel.subscriber.pull.return_value = MagicMock(received_messages=[])
-        transport.channels = [channel]
-
-        transport._submit_get_bulk_requests()
-        _, not_done = wait(transport._get_bulk_future_to_queue, timeout=5)
-
-        assert not not_done
-        assert (
-            channel.subscriber.pull.call_args.kwargs['timeout']
-            == expected_timeout
-        )
-
-    @patch.object(Channel, '_unacked_extender', None)
-    @patch.object(Channel, '_stop_extender', threading.Event())
-    @patch.object(Channel, '_n_channels', AtomicCounter())
-    @patch('kombu.transport.gcpubsub.SubscriberClient')
-    @patch('kombu.transport.gcpubsub.PublisherClient')
-    def test_ensure_retries_publish_not_confirmed_once(self, *mock_clients):
-        publish = MagicMock(
-            side_effect=PublishNotConfirmedError('not confirmed'),
-            __name__='publish',
-        )
-        connection = Connection(
-            'gcpubsub://projects/test_project', transport=Transport
-        )
-        try:
-            with pytest.raises(PublishNotConfirmedError):
-                connection.ensure(MagicMock(), publish, max_retries=3)()
-        finally:
-            connection.release()
-
-        assert publish.call_count == 2

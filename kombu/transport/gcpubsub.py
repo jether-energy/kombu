@@ -30,36 +30,14 @@ Transport Options
   activity or changes made to their properties are removed after this period.
   Examples of subscriber activities include open connections,
   active pulls, or successful pushes.
-* ``wait_time_seconds``: (int) The timeout of a single-message pull
-  (``basic_get``), and of the consumer pull when ``pull_timeout_seconds``
-  is 0 or None.
+* ``wait_time_seconds``: (int) The maximum time to wait for new messages.
   Defaults to 10.
-* ``pull_timeout_seconds``: (int) The timeout of each pull request that the
-  consumer sends for an active queue. A longer timeout means fewer pull
-  requests on a quiet queue. At exit, the process waits for each pull in
-  progress to end, so a longer timeout can also delay the exit.
-  Defaults to 10.
-* ``retry_timeout_seconds``: (int) The deadline for the retries of pulls,
-  acks and fanout publishes.
-  Defaults to 300.
-* ``publish_confirm_timeout_seconds``: (float) The maximum time a publish
-  waits for Pub/Sub to confirm the message. It applies to every publish on
-  the connection, not only to task messages. If the publish fails or is not
-  confirmed in this time, it raises
-  ``kombu.transport.gcpubsub.PublishNotConfirmedError``. The error is one of
-  the transport's ``channel_errors``, and the transport has no
-  ``recoverable_connection_errors``, so ``Producer.publish(retry=True)``
-  opens a new channel with a new publisher client and retries the publish
-  one time. A publish that is not confirmed in time is not cancelled and
-  can still arrive, so the retry can send the message two times. When the
-  option is None, a publish does not wait, and a publish that fails after
-  the call returns is only logged.
-  Defaults to None.
+* ``retry_timeout_seconds``: (int) The maximum time to wait before retrying.
 * ``bulk_max_messages``: (int) The maximum number of messages to pull in bulk.
   Defaults to 100.
 * ``pubsub_api_transport``: (str) The transport protocol to use for
   Pub/Sub API calls. Valid values are 'rest', 'grpc', or 'grpc_asyncio'.
-  Defaults to 'grpc'.
+  Defaults to 'rest'.
 * ``stable_fanout_subscriptions``: (bool) Name a fanout queue's subscription
   after the queue and host only, without the process id, so it can be created
   ahead of the process that consumes it. Binding to one that already exists
@@ -122,10 +100,6 @@ CHARS_REPLACE_TABLE = {
     ord('.'): ord('-'),
     **{ord(c): ord('_') for c in PUNCTUATIONS_TO_REPLACE},
 }
-
-
-class PublishNotConfirmedError(Exception):
-    """A publish failed, or was not confirmed in time."""
 
 
 class UnackedIds:
@@ -202,7 +176,6 @@ class Channel(virtual.Channel):
     supports_fanout = True
     do_restore = False  # pub/sub does that for us
     default_wait_time_seconds = 10
-    default_pull_timeout_seconds = 10
     default_ack_deadline_seconds = 240
     default_expiration_seconds = 86400
     default_retry_timeout_seconds = 300
@@ -421,7 +394,7 @@ class Channel(virtual.Channel):
             encoded_message.encode("utf-8"),
             routing_key=routing_key,
         )
-        self._handle_publish_future(
+        self._log_publish_failure(
             future, qdesc.topic_path, routing_key, message
         )
 
@@ -446,9 +419,9 @@ class Channel(virtual.Channel):
             encoded_message.encode("utf-8"),
             retry=Retry(deadline=self.retry_timeout_seconds),
         )
-        self._handle_publish_future(future, topic_path, routing_key, message)
+        self._log_publish_failure(future, topic_path, routing_key, message)
 
-    def _handle_publish_future(self, future, topic_path, routing_key, message):
+    def _log_publish_failure(self, future, topic_path, routing_key, message):
         # the publisher sends in a background thread, so a failed publish
         # shows only on its future
         correlation_id = message['properties'].get('correlation_id')
@@ -466,17 +439,6 @@ class Channel(virtual.Channel):
                 )
 
         future.add_done_callback(log_failure)
-        timeout = self.publish_confirm_timeout_seconds
-        if timeout is None:
-            return
-        try:
-            future.result(timeout=timeout)
-        except Exception as exc:
-            raise PublishNotConfirmedError(
-                f'publish to topic: {topic_path}, routing_key: {routing_key}, '
-                f'correlation_id: {correlation_id} failed or was not '
-                f'confirmed in {timeout}s: {exc!r}'
-            ) from exc
 
     def _get(self, queue: str, timeout: float = None):
         """Retrieves a single message from a queue."""
@@ -748,20 +710,10 @@ class Channel(virtual.Channel):
         )
 
     @cached_property
-    def pull_timeout_seconds(self):
-        return self.transport_options.get(
-            'pull_timeout_seconds', self.default_pull_timeout_seconds
-        )
-
-    @cached_property
     def retry_timeout_seconds(self):
         return self.transport_options.get(
             'retry_timeout_seconds', self.default_retry_timeout_seconds
         )
-
-    @cached_property
-    def publish_confirm_timeout_seconds(self):
-        return self.transport_options.get('publish_confirm_timeout_seconds')
 
     @cached_property
     def ack_deadline_seconds(self):
@@ -846,7 +798,6 @@ class Transport(virtual.Transport):
             publisher_exceptions.PublishError,
             publisher_exceptions.TimeoutError,
             publisher_exceptions.PublishToPausedOrderingKeyException,
-            PublishNotConfirmedError,
         )
         + (subscriber_exceptions.AcknowledgeError,)
     )
@@ -899,7 +850,9 @@ class Transport(virtual.Transport):
         self._rm_empty_bulk_requests()
 
         # submit new requests for all active queues
-        self._submit_get_bulk_requests()
+        # longer timeout means less frequent polling
+        # and more messages in a single bulk
+        self._submit_get_bulk_requests(timeout=10)
 
         done, _ = wait(
             self._get_bulk_future_to_queue,
@@ -934,7 +887,7 @@ class Transport(virtual.Transport):
         for f in empty:
             self._get_bulk_future_to_queue.pop(f, None)
 
-    def _submit_get_bulk_requests(self):
+    def _submit_get_bulk_requests(self, timeout):
         queues_with_submitted_get_bulk = set(
             self._get_bulk_future_to_queue.values()
         )
@@ -943,8 +896,6 @@ class Transport(virtual.Transport):
             for queue in channel._active_queues:
                 if queue in queues_with_submitted_get_bulk:
                     continue
-                future = self._pool.submit(
-                    channel._get_bulk, queue, channel.pull_timeout_seconds
-                )
+                future = self._pool.submit(channel._get_bulk, queue, timeout)
                 self._get_bulk_future_to_queue[future] = queue
 
